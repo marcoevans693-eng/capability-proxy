@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
 
 from .executor import execute_tool
 from .ledger import Ledger, utc_now_iso
+from .ledger_read import load_run_snapshot_ro, read_events_ro, read_receipt_ro
 from .models import (
     ApproveRequest,
     CreateRunRequest,
@@ -18,11 +17,11 @@ from .models import (
     RunRecord,
     RunState,
 )
+from .null_executor import NullProviderExecutor
 from .policy import PolicyError, validate_proposal
 from .preflight import build_preflight_report
 from .provider_router import bind_and_canonicalize
 from .providers import ProviderRequest
-from .null_executor import NullProviderExecutor
 from .settings import get_settings
 
 
@@ -31,8 +30,13 @@ settings = get_settings()
 ledger = Ledger(settings.DATA_ROOT)
 
 
-def _load_or_404(run_id: str) -> RunRecord:
-    run = ledger.load_run_snapshot(run_id)
+def _load_or_404_readonly(run_id: str) -> RunRecord:
+    """
+    Read-only load for operability endpoints.
+
+    MUST NOT create directories or write files.
+    """
+    run = load_run_snapshot_ro(settings.DATA_ROOT, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="run not found")
     return run
@@ -42,6 +46,45 @@ def _spent_today_stub() -> float:
     # v0: no cross-run aggregation yet; treat as 0 until we implement daily ledger.
     # This keeps the contract explicit: costs are conservative + enforced by caps once pricing table is real.
     return 0.0
+
+
+# -----------------------------
+# Read-only operability endpoints
+# -----------------------------
+
+@app.get("/runs/{run_id}", response_model=RunRecord)
+def get_run(run_id: str) -> RunRecord:
+    return _load_or_404_readonly(run_id)
+
+
+@app.get("/runs/{run_id}/events")
+def get_run_events(run_id: str) -> Dict[str, Any]:
+    _ = _load_or_404_readonly(run_id)  # ensures 404 without side effects
+    events = read_events_ro(settings.DATA_ROOT, run_id)
+    if events is None:
+        raise HTTPException(status_code=404, detail="events not found")
+    return {"run_id": run_id, "events": events}
+
+
+@app.get("/runs/{run_id}/receipt")
+def get_run_receipt(run_id: str) -> Dict[str, Any]:
+    _ = _load_or_404_readonly(run_id)  # ensures 404 without side effects
+    receipt = read_receipt_ro(settings.DATA_ROOT, run_id)
+    if receipt is None:
+        raise HTTPException(status_code=404, detail="receipt not found")
+    return {"run_id": run_id, "receipt": receipt}
+
+
+# -----------------------------
+# Write path (governed lifecycle)
+# -----------------------------
+
+def _load_or_404(run_id: str) -> RunRecord:
+    # NOTE: this path is allowed to create the run directory because it is the governed write path.
+    run = ledger.load_run_snapshot(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="run not found")
+    return run
 
 
 @app.post("/runs", response_model=CreateRunResponse)
@@ -258,27 +301,3 @@ def execute(run_id: str) -> ExecuteResponse:
     ledger.append_event(run_id, "run.receipt_written", {"receipt_hash": receipt_hash})
 
     return ExecuteResponse(run_id=run_id, state=run.state)
-
-
-# Minimal OpenAI-compatible stub so Continue can point at this proxy during bring-up
-class ChatCompletionsReq(BaseModel):
-    model: str
-    messages: List[Dict[str, Any]]
-    max_tokens: int | None = None
-
-
-@app.post("/v1/chat/completions")
-def chat_completions_stub(req: ChatCompletionsReq) -> Dict[str, Any]:
-    # This is intentionally non-functional until provider pass-through is approved/implemented.
-    content = (
-        "Capability Proxy v0 is running. Provider pass-through is disabled. "
-        "Use /runs preflight+approval+execute APIs for governed tool runs."
-    )
-    return {
-        "id": "stub",
-        "object": "chat.completion",
-        "created": int(datetime.now(timezone.utc).timestamp()),
-        "model": req.model,
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-    }
