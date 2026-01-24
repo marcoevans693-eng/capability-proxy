@@ -9,7 +9,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from .executor import execute_tool
-from .ledger import Ledger, sha256_json, utc_now_iso
+from .ledger import Ledger, utc_now_iso
 from .models import (
     ApproveRequest,
     CreateRunRequest,
@@ -17,10 +17,12 @@ from .models import (
     ExecuteResponse,
     RunRecord,
     RunState,
-    ToolRequest,
 )
 from .policy import PolicyError, validate_proposal
 from .preflight import build_preflight_report
+from .provider_router import bind_and_canonicalize
+from .providers import ProviderRequest
+from .null_executor import NullProviderExecutor
 from .settings import get_settings
 
 
@@ -123,6 +125,51 @@ def approve(run_id: str, req: ApproveRequest) -> Dict[str, Any]:
     return {"run_id": run_id, "state": run.state, "approval": approval_obj}
 
 
+def _execute_provider_attempt(run: RunRecord) -> Dict[str, Any]:
+    """
+    Governed provider execution path (v0): bind -> canonicalize -> NullProviderExecutor.
+
+    NO network calls are permitted in v0. NullProviderExecutor must fail closed.
+    """
+    if not run.proposal.messages:
+        raise HTTPException(status_code=400, detail="missing proposal.messages for provider execution")
+
+    provider_req = ProviderRequest(
+        provider=run.proposal.provider_model.provider,  # type: ignore[arg-type]
+        model=run.proposal.provider_model.model,
+        messages=run.proposal.messages,
+        output_token_cap=run.proposal.output_token_cap,
+        temperature=None,
+        stop=None,
+    )
+
+    canonical = bind_and_canonicalize(provider_req)
+
+    envelope = {
+        "provider": canonical.provider,
+        "model": canonical.model,
+        "payload_sha256": canonical.sha256,
+        "canonical_json": canonical.canonical_json,
+    }
+
+    ledger.append_event(run.run_id, "provider.bound", envelope)
+
+    executor = NullProviderExecutor()
+    try:
+        _ = executor.execute_once(provider_req)
+        # If this ever happens, it's a policy breach for v0.
+        raise RuntimeError("provider executor returned unexpectedly in v0")
+    except Exception as e:
+        # Fail closed (expected in v0)
+        err = f"{type(e).__name__}: {e}"
+        ledger.append_event(run.run_id, "provider.attempt_failed_closed", {"error": err, **envelope})
+        return {
+            "ok": False,
+            "error": err,
+            **envelope,
+        }
+
+
 @app.post("/runs/{run_id}/execute", response_model=ExecuteResponse)
 def execute(run_id: str) -> ExecuteResponse:
     run = _load_or_404(run_id)
@@ -144,27 +191,37 @@ def execute(run_id: str) -> ExecuteResponse:
     ledger.save_run_snapshot(run)
 
     tool_results: List[Dict[str, Any]] = []
+    provider_attempt: Dict[str, Any] | None = None
     ok_all = True
     last_error = None
 
-    for tr in run.proposal.tool_plan:
-        ok, res, err = execute_tool(settings, tr)
-        event_payload = {
-            "sequence_no": tr.sequence_no,
-            "tool": tr.tool.value,
-            "args": tr.args,
-            "ok": ok,
-            "result": res,
-            "error": err,
-        }
-        ledger.append_event(run_id, "tool.invoked", event_payload)
-        tool_results.append(event_payload)
+    # Provider execution path takes precedence if messages are present.
+    # This satisfies the v0 wiring goal: preflight -> approval -> bind_and_canonicalize -> NullProviderExecutor.
+    if run.proposal.messages is not None:
+        provider_attempt = _execute_provider_attempt(run)
+        ok_all = bool(provider_attempt.get("ok"))
+        if not ok_all:
+            last_error = provider_attempt.get("error") or "provider attempt failed closed"
+    else:
+        # Tool-plan execution path (existing behavior)
+        for tr in run.proposal.tool_plan:
+            ok, res, err = execute_tool(settings, tr)
+            event_payload = {
+                "sequence_no": tr.sequence_no,
+                "tool": tr.tool.value,
+                "args": tr.args,
+                "ok": ok,
+                "result": res,
+                "error": err,
+            }
+            ledger.append_event(run_id, "tool.invoked", event_payload)
+            tool_results.append(event_payload)
 
-        if not ok:
-            ok_all = False
-            last_error = err or "tool failed"
-            if settings.STOP_ON_FIRST_FAILURE:
-                break
+            if not ok:
+                ok_all = False
+                last_error = err or "tool failed"
+                if settings.STOP_ON_FIRST_FAILURE:
+                    break
 
     run.execution_finished_at = utc_now_iso()
     run.last_error = last_error
@@ -188,6 +245,7 @@ def execute(run_id: str) -> ExecuteResponse:
         "approval": run.approval.model_dump() if run.approval else None,
         "execution_started_at": run.execution_started_at,
         "execution_finished_at": run.execution_finished_at,
+        "provider_attempt": provider_attempt,
         "tool_results": tool_results,
         "failure_contract": {
             "auto_retries": False,
