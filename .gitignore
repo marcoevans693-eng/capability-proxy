@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Packaging
+*.egg-info/
+dist/
+build/
+
+# Runtime data
+cap_proxy_data/
+
+# Environment
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+.vscode/
