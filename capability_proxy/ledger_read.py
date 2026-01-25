@@ -43,6 +43,65 @@ def load_run_snapshot_ro(data_root: str, run_id: str) -> Optional[RunRecord]:
     return RunRecord.model_validate(data)
 
 
+def list_runs_page_ro(
+    data_root: str,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+) -> List[Dict[str, Any]]:
+    """
+    Read-only, deterministic run index paging.
+
+    Deterministic ordering:
+      - directory name ordering (lexicographic by run_id)
+
+    Behavior:
+      - lists directories only under <data_root>/runs
+      - for each directory, attempts to load run.json via RunRecord parsing
+      - skips runs with missing/invalid run.json (no hard failure)
+      - applies offset/limit AFTER deterministic ordering (by directory name)
+
+    MUST NOT create directories or write files.
+    """
+    if limit <= 0:
+        raise ValueError("limit must be >= 1")
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+
+    root = Path(data_root).resolve()
+    runs_dir = (root / "runs").resolve()
+    if not runs_dir.exists() or not runs_dir.is_dir():
+        return []
+
+    run_ids: List[str] = []
+    for p in runs_dir.iterdir():
+        if p.is_dir():
+            run_ids.append(p.name)
+
+    run_ids.sort()  # deterministic by directory name
+    page_ids = run_ids[offset : offset + limit]
+
+    out: List[Dict[str, Any]] = []
+    for run_id in page_ids:
+        try:
+            run = load_run_snapshot_ro(data_root, run_id)
+            if not run:
+                continue
+            out.append(
+                {
+                    "run_id": run.run_id,
+                    "state": str(run.state),
+                    "created_at": run.created_at,
+                    "created_by": run.created_by,
+                }
+            )
+        except Exception:
+            # Skip invalid/unparseable run.json; do NOT 500.
+            continue
+
+    return out
+
+
 def read_events_page_ro(
     data_root: str,
     run_id: str,

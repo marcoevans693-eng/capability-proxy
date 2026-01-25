@@ -5,10 +5,14 @@ from __future__ import annotations
 from typing import Any, Dict, List
 
 from fastapi import FastAPI, HTTPException, Query
-
 from .executor import execute_tool
 from .ledger import Ledger, utc_now_iso
-from .ledger_read import load_run_snapshot_ro, read_events_page_ro, read_receipt_ro
+from .ledger_read import (
+    load_run_snapshot_ro,
+    read_events_page_ro,
+    read_receipt_ro,
+    list_runs_page_ro,
+)
 from .models import (
     ApproveRequest,
     CreateRunRequest,
@@ -44,13 +48,34 @@ def _load_or_404_readonly(run_id: str) -> RunRecord:
 
 def _spent_today_stub() -> float:
     # v0: no cross-run aggregation yet; treat as 0 until we implement daily ledger.
-    # This keeps the contract explicit: costs are conservative + enforced by caps once pricing table is real.
     return 0.0
 
 
 # -----------------------------
 # Read-only operability endpoints
 # -----------------------------
+
+@app.get("/runs")
+def list_runs(
+    limit: int = Query(50, ge=1, le=5000),
+    offset: int = Query(0, ge=0),
+    raw: bool = Query(False),
+) -> Any:
+    runs = list_runs_page_ro(settings.DATA_ROOT, limit=limit, offset=offset)
+    if raw:
+        return runs
+    returned = len(runs)
+    next_offset = offset + returned
+    return {
+        "paging": {
+            "limit": limit,
+            "offset": offset,
+            "returned": returned,
+            "next_offset": next_offset,
+        },
+        "runs": runs,
+    }
+
 
 @app.get("/runs/{run_id}", response_model=RunRecord)
 def get_run(run_id: str) -> RunRecord:
@@ -73,7 +98,12 @@ def get_run_events(
     next_offset = offset + len(events)
     return {
         "run_id": run_id,
-        "paging": {"limit": limit, "offset": offset, "returned": len(events), "next_offset": next_offset},
+        "paging": {
+            "limit": limit,
+            "offset": offset,
+            "returned": len(events),
+            "next_offset": next_offset,
+        },
         "events": events,
     }
 
@@ -106,7 +136,6 @@ def _load_or_404(run_id: str) -> RunRecord:
 
 @app.post("/runs", response_model=CreateRunResponse)
 def create_run(req: CreateRunRequest) -> CreateRunResponse:
-    # validate proposal against hard caps + allowlists
     try:
         validate_proposal(settings, req.proposal)
     except PolicyError as e:
@@ -132,7 +161,6 @@ def preflight(run_id: str) -> Dict[str, Any]:
     if run.state not in (RunState.DRAFT, RunState.PREFLIGHTED, RunState.AWAITING_APPROVAL):
         raise HTTPException(status_code=400, detail="run not in preflightable state")
 
-    # validate again (proposal could have been edited out-of-band)
     try:
         validate_proposal(settings, run.proposal)
     except PolicyError as e:
@@ -141,7 +169,6 @@ def preflight(run_id: str) -> Dict[str, Any]:
     spent_today = _spent_today_stub()
     report, preflight_hash = build_preflight_report(settings, run.run_id, run.proposal, spent_today)
 
-    # enforce REJECT by refusing to advance to approval
     if report.cost_estimates.verdict != "OK":
         ledger.append_event(run_id, "run.preflight_rejected", report.model_dump())
         run.preflight = report
@@ -186,11 +213,6 @@ def approve(run_id: str, req: ApproveRequest) -> Dict[str, Any]:
 
 
 def _execute_provider_attempt(run: RunRecord) -> Dict[str, Any]:
-    """
-    Governed provider execution path (v0): bind -> canonicalize -> NullProviderExecutor.
-
-    NO network calls are permitted in v0. NullProviderExecutor must fail closed.
-    """
     if not run.proposal.messages:
         raise HTTPException(status_code=400, detail="missing proposal.messages for provider execution")
 
@@ -217,17 +239,11 @@ def _execute_provider_attempt(run: RunRecord) -> Dict[str, Any]:
     executor = NullProviderExecutor()
     try:
         _ = executor.execute_once(provider_req)
-        # If this ever happens, it's a policy breach for v0.
         raise RuntimeError("provider executor returned unexpectedly in v0")
     except Exception as e:
-        # Fail closed (expected in v0)
         err = f"{type(e).__name__}: {e}"
         ledger.append_event(run.run_id, "provider.attempt_failed_closed", {"error": err, **envelope})
-        return {
-            "ok": False,
-            "error": err,
-            **envelope,
-        }
+        return {"ok": False, "error": err, **envelope}
 
 
 @app.post("/runs/{run_id}/execute", response_model=ExecuteResponse)
@@ -240,11 +256,9 @@ def execute(run_id: str) -> ExecuteResponse:
     if not run.preflight or not run.preflight_hash or not run.approval:
         raise HTTPException(status_code=400, detail="missing preflight/approval")
 
-    # bind approval to preflight hash (tamper guard)
     if run.approval.preflight_hash != run.preflight_hash:
         raise HTTPException(status_code=403, detail="approval no longer valid for this preflight")
 
-    # mark executing
     run.state = RunState.EXECUTING
     run.execution_started_at = utc_now_iso()
     ledger.append_event(run_id, "run.executing", {"started_at": run.execution_started_at})
@@ -255,15 +269,12 @@ def execute(run_id: str) -> ExecuteResponse:
     ok_all = True
     last_error = None
 
-    # Provider execution path takes precedence if messages are present.
-    # This satisfies the v0 wiring goal: preflight -> approval -> bind_and_canonicalize -> NullProviderExecutor.
     if run.proposal.messages is not None:
         provider_attempt = _execute_provider_attempt(run)
         ok_all = bool(provider_attempt.get("ok"))
         if not ok_all:
             last_error = provider_attempt.get("error") or "provider attempt failed closed"
     else:
-        # Tool-plan execution path (existing behavior)
         for tr in run.proposal.tool_plan:
             ok, res, err = execute_tool(settings, tr)
             event_payload = {
@@ -291,11 +302,14 @@ def execute(run_id: str) -> ExecuteResponse:
         ledger.append_event(run_id, "run.succeeded", {"finished_at": run.execution_finished_at})
     else:
         run.state = RunState.FAILED
-        ledger.append_event(run_id, "run.failed", {"finished_at": run.execution_finished_at, "error": last_error})
+        ledger.append_event(
+            run_id,
+            "run.failed",
+            {"finished_at": run.execution_finished_at, "error": last_error},
+        )
 
     ledger.save_run_snapshot(run)
 
-    # immutable receipt
     receipt_obj = {
         "run_id": run_id,
         "created_at": run.created_at,
