@@ -62,11 +62,14 @@ def get_run_events(
     run_id: str,
     limit: int = Query(200, ge=1, le=5000),
     offset: int = Query(0, ge=0),
-) -> Dict[str, Any]:
+    raw: bool = Query(False),
+) -> Any:
     _ = _load_or_404_readonly(run_id)  # ensures 404 without side effects
     events = read_events_page_ro(settings.DATA_ROOT, run_id, limit=limit, offset=offset)
     if events is None:
         raise HTTPException(status_code=404, detail="events not found")
+    if raw:
+        return events
     next_offset = offset + len(events)
     return {
         "run_id": run_id,
