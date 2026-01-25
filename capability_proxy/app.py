@@ -76,11 +76,16 @@ def get_run_events(
 
 
 @app.get("/runs/{run_id}/receipt")
-def get_run_receipt(run_id: str) -> Dict[str, Any]:
+def get_run_receipt(
+    run_id: str,
+    raw: bool = Query(False),
+) -> Any:
     _ = _load_or_404_readonly(run_id)  # ensures 404 without side effects
     receipt = read_receipt_ro(settings.DATA_ROOT, run_id)
     if receipt is None:
         raise HTTPException(status_code=404, detail="receipt not found")
+    if raw:
+        return receipt
     return {"run_id": run_id, "receipt": receipt}
 
 
