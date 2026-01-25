@@ -43,19 +43,52 @@ def load_run_snapshot_ro(data_root: str, run_id: str) -> Optional[RunRecord]:
     return RunRecord.model_validate(data)
 
 
-def read_events_ro(data_root: str, run_id: str) -> Optional[List[Dict[str, Any]]]:
+def read_events_page_ro(
+    data_root: str,
+    run_id: str,
+    *,
+    limit: int = 200,
+    offset: int = 0,
+) -> Optional[List[Dict[str, Any]]]:
+    """
+    Read-only, deterministic events paging.
+
+    - Streams events.jsonl without loading the full file.
+    - Skips `offset` events, then returns up to `limit` events.
+    - MUST NOT create directories or write files.
+    """
+    if limit <= 0:
+        raise ValueError("limit must be >= 1")
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+
     p = _paths_ro(data_root, run_id)
     if not p.events_jsonl.exists():
         return None
 
     events: List[Dict[str, Any]] = []
     with open(p.events_jsonl, "rb") as f:
-        for raw in f:
+        for idx, raw in enumerate(f):
+            if idx < offset:
+                continue
+
             line = raw.decode("utf-8").strip()
             if not line:
                 continue
+
             events.append(json.loads(line))
+            if len(events) >= limit:
+                break
+
     return events
+
+
+def read_events_ro(data_root: str, run_id: str) -> Optional[List[Dict[str, Any]]]:
+    """
+    Back-compat helper (may load many events).
+    Prefer read_events_page_ro().
+    """
+    return read_events_page_ro(data_root, run_id, limit=10_000_000, offset=0)
 
 
 def read_receipt_ro(data_root: str, run_id: str) -> Optional[Dict[str, Any]]:

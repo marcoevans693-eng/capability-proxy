@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 
 from .executor import execute_tool
 from .ledger import Ledger, utc_now_iso
-from .ledger_read import load_run_snapshot_ro, read_events_ro, read_receipt_ro
+from .ledger_read import load_run_snapshot_ro, read_events_page_ro, read_receipt_ro
 from .models import (
     ApproveRequest,
     CreateRunRequest,
@@ -58,12 +58,21 @@ def get_run(run_id: str) -> RunRecord:
 
 
 @app.get("/runs/{run_id}/events")
-def get_run_events(run_id: str) -> Dict[str, Any]:
+def get_run_events(
+    run_id: str,
+    limit: int = Query(200, ge=1, le=5000),
+    offset: int = Query(0, ge=0),
+) -> Dict[str, Any]:
     _ = _load_or_404_readonly(run_id)  # ensures 404 without side effects
-    events = read_events_ro(settings.DATA_ROOT, run_id)
+    events = read_events_page_ro(settings.DATA_ROOT, run_id, limit=limit, offset=offset)
     if events is None:
         raise HTTPException(status_code=404, detail="events not found")
-    return {"run_id": run_id, "events": events}
+    next_offset = offset + len(events)
+    return {
+        "run_id": run_id,
+        "paging": {"limit": limit, "offset": offset, "returned": len(events), "next_offset": next_offset},
+        "events": events,
+    }
 
 
 @app.get("/runs/{run_id}/receipt")
