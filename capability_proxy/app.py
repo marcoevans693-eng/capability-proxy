@@ -22,6 +22,7 @@ from .models import (
     RunState,
 )
 from .null_executor import NullProviderExecutor
+from .openai_executor import OpenAIProviderExecutor
 from .policy import PolicyError, validate_proposal
 from .preflight import build_preflight_report
 from .provider_router import bind_and_canonicalize
@@ -212,6 +213,13 @@ def approve(run_id: str, req: ApproveRequest) -> Dict[str, Any]:
     return {"run_id": run_id, "state": run.state, "approval": approval_obj}
 
 
+def _select_provider_executor(provider: str):
+    # v0: openai only; everything else remains fail-closed
+    if provider == "openai":
+        return OpenAIProviderExecutor()
+    return NullProviderExecutor()
+
+
 def _execute_provider_attempt(run: RunRecord) -> Dict[str, Any]:
     if not run.proposal.messages:
         raise HTTPException(status_code=400, detail="missing proposal.messages for provider execution")
@@ -236,10 +244,23 @@ def _execute_provider_attempt(run: RunRecord) -> Dict[str, Any]:
 
     ledger.append_event(run.run_id, "provider.bound", envelope)
 
-    executor = NullProviderExecutor()
+    executor = _select_provider_executor(provider_req.provider)
+
     try:
-        _ = executor.execute_once(provider_req)
-        raise RuntimeError("provider executor returned unexpectedly in v0")
+        resp = executor.execute_once(provider_req)
+
+        ok_payload = {
+            "ok": True,
+            "http_status": resp.http_status,
+            "latency_ms": resp.latency_ms,
+            "usage": resp.usage,
+            **envelope,
+        }
+        ledger.append_event(run.run_id, "provider.attempt_succeeded", ok_payload)
+
+        # Include raw_response for receipt auditability
+        return {**ok_payload, "raw_response": resp.raw_response}
+
     except Exception as e:
         err = f"{type(e).__name__}: {e}"
         ledger.append_event(run.run_id, "provider.attempt_failed_closed", {"error": err, **envelope})
